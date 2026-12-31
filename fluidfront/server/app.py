@@ -26,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from ..exporter import EncodeError, encode_video
 from ..gen.schema import load_case
 from ..gen.units import CaseError
-from ..geometry.loaders import GeometryError
+from ..geometry.loaders import SUPPORTED_IMPORT, GeometryError
 from ..geometry.pipeline import build_tunnel_case
 from ..viz import streamlines as trace_streamlines
 from .jobs import (CASES, BusyError, JobManager, NotFound, case_dir,
@@ -57,14 +57,30 @@ async def revalidate_static(request: Request, call_next):
     return response
 
 
+MAX_UPLOAD_BYTES = 256 * 1024 * 1024  # CAD assemblies; bounds memory/disk
+
+
 def _safe_name(raw: str) -> str:
+    """Sanitized base name only. Uniqueness is enforced by the caller with
+    mkdir(exist_ok=False) - an exists() check here would race a concurrent
+    create of the same name and could overwrite/delete the other case."""
     s = re.sub(r"[^a-z0-9_-]+", "-", raw.lower()).strip("-_")[:40] or "case"
     if not re.match(r"^[a-z0-9]", s):
         s = "c-" + s
-    n, i = s, 2
-    while (CASES / n).exists():
-        n, i = f"{s}-{i}", i + 1
-    return n
+    return s
+
+
+def _claim_case_dir(base: str) -> tuple[str, Path]:
+    """Atomically claim the first free `<base>`, `<base>-2`, ... directory."""
+    CASES.mkdir(parents=True, exist_ok=True)
+    n, i = base, 2
+    while True:
+        d = CASES / n
+        try:
+            d.mkdir(exist_ok=False)
+            return n, d
+        except FileExistsError:
+            n, i = f"{base}-{i}", i + 1
 
 
 # ---------------------------------------------------------------- topology --
@@ -132,12 +148,26 @@ async def create_case(
                             detail="rotation_deg must be three finite numbers, "
                                    "e.g. '90,0,0'")
     stem = Path(model.filename or "model").stem
-    cname = _safe_name(name or stem)
-    cdir = CASES / cname
-    cdir.mkdir(parents=True, exist_ok=True)
+    cname, cdir = _claim_case_dir(_safe_name(name or stem))
     suffix = (Path(model.filename or "").suffix or ".stl").lower()
+    if suffix not in SUPPORTED_IMPORT:
+        shutil.rmtree(cdir, ignore_errors=True)
+        raise HTTPException(status_code=422,
+                            detail=f"unsupported model type {suffix or '(none)'!r} "
+                                   f"(use one of {sorted(SUPPORTED_IMPORT)})")
     upload = cdir / f"upload{suffix}"
-    upload.write_bytes(await model.read())
+    try:  # stream to disk in chunks: never hold the whole upload in RAM
+        total = 0
+        with open(upload, "wb") as fh:
+            while chunk := await model.read(1024 * 1024):
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413,
+                                        detail=f"model too large (>{MAX_UPLOAD_BYTES // 2**20} MiB)")
+                fh.write(chunk)
+    except BaseException:
+        shutil.rmtree(cdir, ignore_errors=True)  # we claimed it, safe to drop
+        raise
 
     dev = device_info()
     # cap the mesh so it fits in ~75% of free VRAM, AND inside one OpenCL
@@ -187,16 +217,21 @@ async def create_case(
 @app.get("/api/cases/{name}")
 def case_detail(name: str) -> dict:
     try:
-        cdir = CASES / name
-        if not (cdir / "case.json").is_file():
-            raise NotFound(name)
+        cdir = case_dir(name)  # containment + existence in one check
     except NotFound:
         raise HTTPException(status_code=404, detail=f"no such case: {name!r}")
-    detail = {"name": name, "case": json.loads((cdir / "case.json").read_text()),
-              "status": jobs.read_status(name)}
-    for extra in ("report.json",):
-        if (cdir / extra).is_file():
-            detail[extra[:-5]] = json.loads((cdir / extra).read_text())
+    try:
+        detail = {"name": name,
+                  "case": json.loads((cdir / "case.json").read_text()),
+                  "status": jobs.read_status(name)}
+        for extra in ("report.json",):
+            if (cdir / extra).is_file():
+                try:
+                    detail[extra[:-5]] = json.loads((cdir / extra).read_text())
+                except (OSError, json.JSONDecodeError):
+                    pass  # a torn report.json must not kill the detail view
+    except (OSError, json.JSONDecodeError) as e:
+        raise HTTPException(status_code=422, detail=f"corrupt case file: {e}")
     return detail
 
 
@@ -258,6 +293,9 @@ def snapshot_list(name: str) -> dict:
 @app.get("/api/cases/{name}/field")
 def field(name: str, which: str = "u", t: int | None = None,
           max_points: int = 200_000, fmt: str = "json"):
+    if which not in ("u", "rho", "flags"):
+        raise HTTPException(status_code=422,
+                            detail=f"which {which!r} not in u/rho/flags")
     try:
         arr, meta = read_field(name, which, t,
                                max_points=max(1, min(max_points, 12_000_000)))
@@ -286,7 +324,8 @@ def streamlines_ep(name: str, t: int | None = None,
         case_dir(name)
         u, meta = read_field(name, "u", t, max_points=2_000_000)
         try:
-            fl, _ = read_field(name, "flags", t, max_points=2_000_000)
+            # flags at the SAME step as the velocity snapshot just loaded
+            fl, _ = read_field(name, "flags", meta[4], max_points=2_000_000)
         except NotFound:
             fl = None  # no flags snapshot: integrate freely (rare, early run)
     except NotFound as e:
@@ -377,7 +416,11 @@ async def export_frame(name: str, i: int, request: Request) -> dict:
 
 @app.post("/api/cases/{name}/export/finish")
 def export_finish(name: str, payload: dict) -> dict:
-    fps, fmt = int(payload.get("fps", 12)), str(payload.get("fmt", "mp4"))
+    try:
+        fps = int(payload.get("fps", 12))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="fps must be a number")
+    fmt = str(payload.get("fmt", "mp4"))
     if fmt not in ("mp4", "gif"):
         raise HTTPException(status_code=400, detail="fmt must be mp4 or gif")
     if not 2 <= fps <= 60:
@@ -387,10 +430,14 @@ def export_finish(name: str, payload: dict) -> dict:
     except NotFound:
         raise HTTPException(status_code=404, detail=f"no such case: {name!r}")
     tmp = cdir / "export_frames"
-    n = len(list(tmp.glob("frame_*.jpg"))) if tmp.is_dir() else 0
-    if n < 2:
+    indices = sorted(int(m.group(1)) for m in
+                     (re.match(r"frame_(\d+)\.jpg", p.name)
+                      for p in tmp.glob("frame_*.jpg")) if m) if tmp.is_dir() else []
+    if len(indices) < 2 or indices != list(range(len(indices))):
         raise HTTPException(status_code=400,
-                            detail=f"need at least 2 captured frames (got {n})")
+                            detail="need a contiguous frame sequence starting "
+                                   f"at frame_00000.jpg (got indices {indices[:8]})")
+    n = len(indices)
     try:
         encode_video(tmp, cdir / f"export.{fmt}", fps, fmt)
     except EncodeError as e:

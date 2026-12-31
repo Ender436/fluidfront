@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 import threading
 from datetime import datetime, timezone
@@ -24,6 +25,32 @@ from ..geometry.loaders import GeometryError
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ROOT / "cases"
+
+# Case names are minted by app._safe_name (lowercase alnum/_/-). Every
+# endpoint that takes {name} must re-validate it: CASES / ".." would
+# otherwise escape the cases tree and e.g. DELETE could rmtree an
+# unrelated directory that happens to contain a case.json.
+_CASE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def _case_path(name: str, *parts: str) -> Path:
+    """Join `name` onto CASES, refusing anything that is not a plain
+    case directory name or that resolves outside CASES (symlinks included).
+    Raises NotFound so callers map it to 404."""
+    if not isinstance(name, str) or not _CASE_NAME_RE.match(name):
+        raise NotFound(f"no such case: {name!r}")
+    root = CASES.resolve()
+    d = (root / name).resolve()
+    if d.parent != root or d.name != name:
+        raise NotFound(f"no such case: {name!r}")
+    return d.joinpath(*parts) if parts else d
+
+
+def _status_path(name: str) -> Path | None:
+    try:
+        return _case_path(name, "status.json")
+    except NotFound:
+        return None
 
 STATES = ("created", "building", "running", "done", "failed", "stopped")
 
@@ -112,7 +139,7 @@ def estimated_seconds(cells: int, t_steps: int, device: dict | None = None,
 
 
 def case_dir(name: str) -> Path:
-    d = CASES / name
+    d = _case_path(name)
     if not (d / "case.json").is_file():
         raise NotFound(f"no such case: {name!r}")
     return d
@@ -161,8 +188,8 @@ class JobManager:
         cached = self._status.get(name)
         if cached is not None:
             return dict(cached)
-        p = CASES / name / "status.json"
-        if not p.is_file():
+        p = _status_path(name)
+        if p is None or not p.is_file():
             return None
         try:
             return json.loads(p.read_text())
@@ -181,7 +208,9 @@ class JobManager:
     def _persist_status(self, name: str, status: dict) -> None:
         """Best-effort disk copy; NEVER raises (a status hiccup must not
         take down a running simulation)."""
-        p = CASES / name / "status.json"
+        p = _status_path(name)
+        if p is None:
+            return  # invalid name: keep the in-memory copy only
         data = json.dumps(status, indent=1)
         try:  # atomic path (fine on Linux, usually fine on Windows too)
             tmp = p.with_suffix(".json.tmp")
@@ -253,7 +282,11 @@ class JobManager:
         if cancel is not None:
             cancel.set()
         if thread is not None:
-            thread.join(timeout=5)
+            # With cancellation wired into build() and run_case(), a stopped
+            # worker exits within ~10 s (terminate -> kill escalation).
+            # Join long enough to let it write state 'stopped' instead of
+            # orphaning a compiler/solver; the daemon flag is the backstop.
+            thread.join(timeout=30)
 
     @property
     def active(self) -> str | None:
@@ -261,8 +294,8 @@ class JobManager:
 
     # ----- worker thread: build -> run, with live status -------------------
     def _worker(self, name: str, cancel: threading.Event) -> None:
-        cdir = CASES / name
         try:
+            cdir = case_dir(name)  # re-validate: never trust the stored name
             self.write_status(name, state="building", error=None,
                               started=_now(), percent=0, t=0)
             # a rerun must never show the previous run's frames/forces: drop
@@ -270,10 +303,12 @@ class JobManager:
             _clear_outputs(cdir)
             spec = load_case(cdir)
             gbuild.write_case_files(spec)
-            binary = gbuild.build()
             if cancel.is_set():
                 self.write_status(name, state="stopped")
                 return
+            # build() polls `cancel` and terminates the compiler, so Stop
+            # works during the 1-2 min compile instead of only after it.
+            binary = gbuild.build(cancel=cancel)
             t_steps = int(spec.run.get("t_steps", 0))
             self.write_status(name, state="running", t=0, t_steps=t_steps)
 
@@ -293,7 +328,9 @@ class JobManager:
                 self.write_status(name, state="failed",
                                   error=f"engine exited with code {rc} "
                                         "(see run.log)")
-        except (CaseError, GeometryError, gbuild.BuildError) as e:
+        except gbuild.BuildCancelled:
+            self.write_status(name, state="stopped")
+        except (CaseError, GeometryError, gbuild.BuildError, NotFound) as e:
             self.write_status(name, state="failed", error=str(e))
         except Exception as e:  # noqa: BLE001 - never kill the manager
             self.write_status(name, state="failed", error=f"internal error: {e}")
@@ -355,15 +392,31 @@ def snapshots(name: str) -> dict[str, list[int]]:
     return {k: sorted(v) for k, v in res.items()}
 
 
+def _snapshot_step(path: Path) -> int | None:
+    """Step number from a `which-<step>.vtk` name, or None if the suffix
+    is not a plain decimal (FluidX3D writes unpadded steps)."""
+    _, _, suffix = path.stem.rpartition("-")
+    return int(suffix) if suffix.isdigit() else None
+
+
 def _vtk_candidates(out_dir: Path, which: str, t: int | None,
                     name: str = "") -> list[Path]:
-    """All `which-*.vtk` snapshots at step <= t, oldest first."""
-    files = sorted(out_dir.glob(f"{which}-*.vtk"))
+    """All `which-*.vtk` snapshots at step <= t, oldest first.
+
+    Sorted NUMERICALLY by step: lexicographic path order puts `u-1000`
+    before `u-200`, so [-1] used to serve a stale frame once the step
+    digit count changed."""
+    files = [f for f in out_dir.glob(f"{which}-*.vtk")
+             if _snapshot_step(f) is not None]
+    files.sort(key=lambda f: (_snapshot_step(f), f.name))
     if not files:
         raise NotFound(f"no '{which}' snapshots for case {name!r}")
     if t is not None:
-        files = [f for f in files
-                 if int(f.stem.rpartition("-")[2]) <= t] or files[:1]
+        files = [f for f in files if _snapshot_step(f) <= t]
+        if not files:
+            raise NotFound(
+                f"no '{which}' snapshot at or before step {t} "
+                f"for case {name!r}")
     return files
 
 
@@ -396,9 +449,12 @@ def read_q(name: str, t: int | None = None, grid: int = 96):
     out_dir = case_dir(name) / "output"
     last: Exception | None = None
     for u in reversed(_vtk_candidates(out_dir, "u", t, name)):
-        t_actual = int(u.stem.rpartition("-")[2])
+        t_actual = _snapshot_step(u)
         try:
-            fl = _pick_vtk(out_dir, "flags", t, name)
+            # mask with the flags frame at the SAME step as the velocity
+            # snapshot, not the newest flags <= t (a different geometry /
+            # time step than the field being masked)
+            fl = _pick_vtk(out_dir, "flags", t_actual, name)
         except NotFound:
             fl = None
         try:
@@ -408,6 +464,9 @@ def read_q(name: str, t: int | None = None, grid: int = 96):
     raise ValueError(f"no readable 'u' snapshot for case {name!r}: {last}")
 
 
+FIELD_KINDS = ("u", "rho", "flags")
+
+
 def read_field(name: str, which: str = "u", t: int | None = None,
                max_points: int = 200_000):
     """Latest snapshot of `which` at step <= t, downsampled.
@@ -415,6 +474,9 @@ def read_field(name: str, which: str = "u", t: int | None = None,
     Returns (field, dims): field is float32 (ncomp, nsz, ny, nx) little-endian,
     dims = [nx, ny, nz, ncomp, t_actual].
     """
+    if which not in FIELD_KINDS:
+        raise ValueError(f"unknown field {which!r} (expected one of "
+                         f"{FIELD_KINDS})")
     import numpy as np
     out_dir = case_dir(name) / "output"
     snap = _load_latest_vtk(out_dir, which, t, name)

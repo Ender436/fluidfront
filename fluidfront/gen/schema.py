@@ -39,6 +39,8 @@ class CaseSpec:
 
 
 def _check_domain(dom: dict) -> tuple[int, int, int]:
+    if not isinstance(dom, dict):
+        raise CaseError("domain must be an object with integer nx/ny/nz")
     try:
         nx, ny, nz = int(dom["nx"]), int(dom["ny"]), int(dom["nz"])
     except (KeyError, TypeError, ValueError) as e:
@@ -53,6 +55,34 @@ def _check_domain(dom: dict) -> tuple[int, int, int]:
     return nx, ny, nz
 
 
+def _is_ascii_stl(path: Path) -> bool:
+    """True only for real ASCII STL. A binary STL's 80-byte header is
+    arbitrary bytes, so a naive `startswith(b'solid')` false-positives on
+    binary files whose header happens to begin that way; validate the
+    binary header (triangle count vs file size) first."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(84)
+            size = path.stat().st_size
+    except OSError:
+        return False
+    if len(head) == 84 and size >= 84:
+        count = int.from_bytes(head[80:84], "little")
+        if size == 84 + 50 * count:
+            return False  # structurally binary, whatever the header says
+    if head[:5] != b"solid":
+        return False
+    # ASCII STL declares its facets in text; a short file starting with
+    # "solid" and no binary structure is ASCII by elimination.
+    if size <= 1024:
+        return True
+    try:
+        with open(path, "rb") as f:
+            return b"facet" in f.read(1024)
+    except OSError:
+        return False
+
+
 def load_case(case_dir: Path) -> CaseSpec:
     import json
 
@@ -60,11 +90,18 @@ def load_case(case_dir: Path) -> CaseSpec:
     path = case_dir / "case.json"
     if not path.is_file():
         raise CaseError(f"no case.json in {case_dir}")
-    raw = json.loads(path.read_text())
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise CaseError(f"unreadable case.json: {e}") from None
+    if not isinstance(raw, dict):
+        raise CaseError("case.json must contain a JSON object")
 
     for key in ("domain", "geometry", "flow", "run"):
         if key not in raw:
             raise CaseError(f"case.json missing required section {key!r}")
+        if not isinstance(raw[key], dict):
+            raise CaseError(f"case.json section {key!r} must be an object")
 
     name = str(raw.get("name", case_dir.name))
     nx, ny, nz = _check_domain(raw["domain"])
@@ -74,12 +111,15 @@ def load_case(case_dir: Path) -> CaseSpec:
     if kind not in GEOMETRY_KINDS:
         raise CaseError(f"geometry.kind {kind!r} not in {sorted(GEOMETRY_KINDS)}")
     if kind == "stl":
-        stl = Path(geom.get("path", ""))
+        try:
+            stl = Path(str(geom.get("path", "")))
+        except (TypeError, ValueError):
+            raise CaseError(f"geometry.path must be a string, got {geom.get('path')!r}") from None
         if not stl.is_absolute():
             stl = (case_dir / stl).resolve()
         if not stl.is_file():
             raise CaseError(f"STL not found: {geom.get('path')!r}")
-        if stl.read_bytes()[:5] == b"solid":
+        if _is_ascii_stl(stl):
             raise CaseError("ASCII STL not supported by the engine: convert "
                             "to binary STL (the app does this for you)")
         geom["path_abs"] = str(stl)
@@ -93,6 +133,8 @@ def load_case(case_dir: Path) -> CaseSpec:
     derived = derive(raw)
 
     opts = raw.get("options", {})
+    if not isinstance(opts, dict):
+        raise CaseError("options must be an object")
     precision = str(opts.get("precision", "fp32")).lower()
     if precision not in PRECISIONS:
         raise CaseError(f"options.precision {precision!r} not in {sorted(PRECISIONS)}")
@@ -125,10 +167,13 @@ def load_case(case_dir: Path) -> CaseSpec:
             "cannot run with the subgrid model turned off")
 
     run = raw["run"]
-    force_every = int(run.get("force_every", 25))
+    try:
+        force_every = int(run.get("force_every", 25))
+        snap_every = int(run.get("snapshot_every", max(5 * force_every, 100)))
+    except (TypeError, ValueError):
+        raise CaseError("run.force_every / run.snapshot_every must be integers") from None
     if force_every < 1:
         raise CaseError("run.force_every must be >= 1")
-    snap_every = int(run.get("snapshot_every", max(5 * force_every, 100)))
     if snap_every < 1:
         raise CaseError("run.snapshot_every must be >= 1")
     if snap_every % force_every:
@@ -138,8 +183,11 @@ def load_case(case_dir: Path) -> CaseSpec:
     # of force_every) and no field snapshots get written at all
     run["force_every"] = force_every
     run["snapshot_every"] = snap_every
-    if int(run.get("t_steps", 0)) < 1:
-        raise CaseError("run.t_steps must be >= 1")
+    try:
+        if int(run.get("t_steps", 0)) < 1:
+            raise CaseError("run.t_steps must be >= 1")
+    except (TypeError, ValueError):
+        raise CaseError("run.t_steps must be an integer") from None
 
     out = case_dir / "output"
     out.mkdir(parents=True, exist_ok=True)

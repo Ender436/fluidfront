@@ -95,9 +95,15 @@ def fit_tunnel(bbox_dims_si, tier: str = "standard",
     blockage = (dx * dz) / ((nx / scale) * (nz / scale))
     widened = False
     while blockage > 0.10:  # virtual walls would squeeze the flow: widen
+        nx_c, nz_c = _round4(nx * 1.1), _round4(nz * 1.1)
+        if max_cells is not None and nx_c * ny * nz_c > max_cells:
+            # widening must not undo the VRAM cap applied above; stop here
+            # and let the blockage warning below carry the bad news
+            notes.append("tunnel widening halted to respect the GPU memory "
+                         "cap - blockage will be higher than usual")
+            break
         widened = True
-        nx = _round4(nx * 1.1)
-        nz = _round4(nz * 1.1)
+        nx, nz = nx_c, nz_c
         blockage = (dx * dz) / ((nx / scale) * (nz / scale))
     if widened:
         notes.append("model too wide for the default tunnel - it was widened "

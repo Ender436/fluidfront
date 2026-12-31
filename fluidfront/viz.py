@@ -16,6 +16,7 @@ import numpy as np
 
 BODY_MASK = 65        # engine TYPE_S(1) | TYPE_X(64) = model voxels
 _STEP = 0.75          # integration step in grid cells
+_MAX_WORK = 16_000_000  # max steps * lines for the scratch arrays
 _EPS = 1e-9           # "not moving" threshold (SI m/s)
 
 
@@ -93,6 +94,11 @@ def streamlines(u: np.ndarray, flags: np.ndarray | None,
     pos[:, 1] = 1.0
 
     steps = max_steps or min(4096, 2 * ny + 8)
+    # The (steps+1) x n x 3 scratch array is ~200 MB at the API caps
+    # (4096 lines x 4096 steps); bound total vertex-work so a single
+    # request cannot OOM the server. Long thin domains still get 4096
+    # steps because n is small there.
+    steps = max(1, min(steps, _MAX_WORK // max(1, n)))
     pts = np.full((steps + 1, n, 3), np.nan, np.float32)
     mag = np.full((steps + 1, n), np.nan, np.float32)
     pts[0] = pos

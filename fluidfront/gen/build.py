@@ -16,6 +16,8 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
+from collections import deque
 from pathlib import Path
 
 from .schema import CaseSpec
@@ -32,17 +34,35 @@ class BuildError(Exception):
     pass
 
 
+class BuildCancelled(BuildError):
+    """Build aborted via the cancel event (user Stop) - not a failure."""
+
+
 def write_case_files(spec: CaseSpec) -> None:
+    # Guard first: without a cloned engine there is nothing to generate
+    # into, and the git call below would otherwise surface as a bare
+    # CalledProcessError instead of this actionable BuildError.
+    if not ENGINE.is_dir():
+        raise BuildError(f"engine not found at {ENGINE} - clone it first "
+                         "(see README: git clone ... engine/FluidX3D)")
+    if not SRC.is_dir():
+        raise BuildError(f"engine source tree missing at {SRC} - re-clone "
+                         "engine/FluidX3D")
     gen_dir = spec.case_dir / "gen"
-    gen_dir.mkdir(exist_ok=True)
+    gen_dir.mkdir(parents=True, exist_ok=True)
 
     setup = generate_setup(spec)
     # defines must always be regenerated from the pristine upstream file;
     # the engine is pinned, so read the original straight from its git object.
-    base_defines = subprocess.run(
-        ["git", "-C", str(ENGINE), "show", "HEAD:src/defines.hpp"],
-        capture_output=True, text=True, check=True,
-    ).stdout
+    try:
+        base_defines = subprocess.run(
+            ["git", "-C", str(ENGINE), "show", "HEAD:src/defines.hpp"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+    except (subprocess.CalledProcessError, OSError) as e:
+        raise BuildError(f"could not read pristine src/defines.hpp from the "
+                         f"engine git repo at {ENGINE} ({e}); is "
+                         f"engine/FluidX3D a complete clone?") from e
     defines = generate_defines(spec, base_defines)
 
     (gen_dir / "setup.cpp").write_text(setup)
@@ -80,11 +100,61 @@ def _msbuild() -> str:
     raise BuildError(f"MSBuild.exe not found under {root}")
 
 
-def build(jobs: int | None = None) -> Path:
-    """Compile the engine (make Linux / MSBuild). Returns binary path."""
+def _run_compiler(cmd: list[str], cwd: Path,
+                  cancel: threading.Event | None = None) -> None:
+    """Run the compiler to completion, draining its output on a reader
+    thread into a bounded tail buffer.
+
+    The drain matters: a poll-only loop over a PIPE lets the OS pipe buffer
+    fill (MSBuild/make are verbose, buffers are KiB-scale), after which the
+    child blocks on write and poll() never returns - build() would hang
+    forever unless the user happened to press Stop. Raises BuildCancelled
+    when `cancel` is set, BuildError (with the last 40 output lines) when
+    the compiler exits nonzero."""
+    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="replace")
+    tail: deque[str] = deque(maxlen=40)
+
+    def _drain() -> None:
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                tail.append(line)
+
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
+    try:
+        while proc.poll() is None:
+            if cancel is not None and cancel.wait(0.25):
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                raise BuildCancelled("engine build cancelled")
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+        raise
+    finally:
+        reader.join(timeout=10)  # the pipe closes once the child is gone
+    if proc.returncode != 0:
+        raise BuildError("engine build failed:\n" + "".join(tail))
+
+
+def build(jobs: int | None = None,
+           cancel: threading.Event | None = None) -> Path:
+    """Compile the engine (make Linux / MSBuild). Returns binary path.
+
+    `cancel`: if a threading.Event is given and set, the compiler is
+    terminated (case Stop during the 1-2 min build) and BuildCancelled is
+    raised - a subprocess.run() here would ignore Stop entirely."""
     if not ENGINE.is_dir():
         raise BuildError(f"engine not found at {ENGINE} - clone it first "
                          "(see README: git clone ... engine/FluidX3D)")
+    if cancel is not None and cancel.is_set():
+        raise BuildCancelled("engine build cancelled")
     if IS_WINDOWS:
         cmd = [_msbuild(), "FluidX3D.vcxproj",
                "/p:Configuration=Release", "/p:Platform=x64",
@@ -95,11 +165,7 @@ def build(jobs: int | None = None) -> Path:
     else:
         nproc = jobs or (os.cpu_count() or 4)
         cmd = ["make", "Linux", f"-j{nproc}"]
-    r = subprocess.run(cmd, cwd=ENGINE, capture_output=True, text=True,
-                       errors="replace")
-    if r.returncode != 0:
-        tail = "\n".join((r.stdout + "\n" + r.stderr).splitlines()[-40:])
-        raise BuildError(f"engine build failed:\n{tail}")
+    _run_compiler(cmd, ENGINE, cancel)
     if not BIN.is_file():
         raise BuildError(f"build succeeded but {BIN} missing")
     return BIN

@@ -34,7 +34,7 @@ def inspect_mesh(mesh: trimesh.Trimesh) -> dict:
             if hasattr(mesh, "is_winding_consistent") and not mesh.is_winding_consistent:
                 extra = " some faces point inwards (flipped normals);"
             problems.append((
-                "warn",
+                "fail",
                 "the model has open surfaces (not watertight)",
                 f"the voxelizer needs a closed shell (~{holes} open edges "
                 f"found){extra} "

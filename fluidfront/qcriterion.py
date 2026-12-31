@@ -51,7 +51,7 @@ def q_criterion(u_vtk: Path, flags_vtk: Path | None = None,
     field = np.ascontiguousarray(snap["field"], dtype=np.float32)  # (3,nz,ny,nx)
     nx, ny, nz = snap["dims"]
     sp = snap["spacing"]  # physical dx, dy, dz (m); VTK export is SI
-    if len(sp) != 3 or sp[0] <= 0:
+    if len(sp) != 3 or any(not math.isfinite(s) or s <= 0 for s in sp):
         raise ValueError(f"{u_vtk}: bad VTK spacing {sp}")
 
     # decimate first: iso-surfaces can't show detail finer than `grid` anyway

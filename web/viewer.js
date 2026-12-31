@@ -134,7 +134,7 @@ export class Viewer {
       obj.geometry.dispose();
       obj.material.dispose();
     }
-    this.points = this.solid = this.iso = null;
+    this.points = this.solid = this.iso = this.lines = null;
   }
 
   _disposeSolid() {
@@ -543,7 +543,9 @@ export class Viewer {
 
   _syncUnits() {
     // aim at the model (engine center: x=0.5·nx, y≈0.33·ny, z=0.5·nz)
-    const dims = this.raw?.dims || this.isoDims || this.streamDims;
+    // full-resolution dims first: this.raw is the downsampled point cloud
+    // and would frame the camera to the strided grid, not the domain
+    const dims = this.isoDims || this.streamDims || this.raw?.dims;
     if (dims) {
       const [nx, ny, nz] = dims, s = Math.max(nx, ny, nz);
       this.controls.target.set(0.33 * ny / s, 0.5 * nz / s, 0.5 * nx / s);

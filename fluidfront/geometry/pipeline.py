@@ -11,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .autolayout import fit_tunnel
-from .loaders import bbox_rotated, export_binary_stl, load_model
+from .loaders import GeometryError, bbox_rotated, export_binary_stl, load_model
 from .quality import feature_warnings, inspect_mesh
 
 DEFAULT_ROTATION = (90.0, 0.0, 0.0)  # STL Z-up -> tunnel: length along +y flow
@@ -47,6 +47,15 @@ def build_tunnel_case(model_path: Path | str, case_dir: Path | str, *,
     mesh = load_model(model_path)
 
     insp = inspect_mesh(mesh)
+    # 'fail' severity means the voxelizer cannot produce a usable solid
+    # (open shell with holes): refuse the case here instead of burning
+    # minutes on a broken voxelization. The hint carries the fix
+    # (auto-repair or Blender cleanup); the server maps GeometryError
+    # to a 422 with this message.
+    fails = [f"{text} {hint}" for sev, text, hint in insp["problems"]
+             if sev == "fail"]
+    if fails:
+        raise GeometryError("; ".join(fails))
     rot = tuple(float(v) for v in rotation_deg)
     bb = bbox_rotated(mesh, rot)
     lay = fit_tunnel(bb["dims"], tier=tier, size_lu=size_lu, max_cells=max_cells)

@@ -130,7 +130,10 @@ def check_cyl2d(case_dir: Path, spec) -> tuple[bool, str]:
 
 
 def check_poiseuille(case_dir: Path, spec) -> tuple[bool, str]:
-    files = sorted((case_dir / "output").glob("u-*.vtk"))
+    # numeric by step: lexicographic order puts u-1000 before u-200
+    files = sorted((f for f in (case_dir / "output").glob("u-*.vtk")
+                    if f.stem.rpartition("-")[2].isdigit()),
+                   key=lambda f: int(f.stem.rpartition("-")[2]))
     if not files:
         return False, "no velocity snapshots found"
     snap = load_vtk(files[-1])
@@ -215,6 +218,9 @@ def main(argv=None) -> int:
             failures += 0 if ok else 1
         except (CaseError, BuildError, FileNotFoundError) as e:
             print(f"  FAIL: {e}")
+            failures += 1
+        except Exception as e:  # one case's bug must not abort the suite
+            print(f"  FAIL: unexpected {type(e).__name__}: {e}")
             failures += 1
 
     print(f"\nvalidate: {failures} failure(s)")

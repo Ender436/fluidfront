@@ -58,33 +58,60 @@ class Derived:
 
 
 def fluid_properties(fluid: dict) -> tuple[float, float, str]:
+    if not isinstance(fluid, dict):
+        raise CaseError(f"fluid must be an object, got {type(fluid).__name__}")
     kind = str(fluid.get("kind", "air")).lower()
     if kind in FLUIDS:
         f = FLUIDS[kind]
         return f["rho_si"], f["nu_si"], f["label"]
     if "rho_si" in fluid and "nu_si" in fluid:
-        return float(fluid["rho_si"]), float(fluid["nu_si"]), "custom fluid"
+        try:
+            return (float(fluid["rho_si"]), float(fluid["nu_si"]),
+                    "custom fluid")
+        except (TypeError, ValueError):
+            raise CaseError("custom fluid rho_si/nu_si must be numbers") from None
     raise CaseError(f"unknown fluid {kind!r}; use air/water or give rho_si/nu_si")
 
 
+def _num(value, what: str) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        raise CaseError(f"{what} must be a number, got {value!r}") from None
+    if not math.isfinite(out):
+        raise CaseError(f"{what} must be finite, got {value!r}")
+    return out
+
+
 def derive(case: dict) -> Derived:
-    """Compute and sanity-check all lattice parameters for a case dict."""
-    geom = case["geometry"]
-    flow = case["flow"]
+    """Compute and sanity-check all lattice parameters for a case dict.
+
+    Hand-written case.json files must fail with CaseError here (the
+    validator and worker only catch CaseError), never KeyError/AttributeError
+    from a missing section or field."""
+    if not isinstance(case, dict):
+        raise CaseError(f"case must be an object, got {type(case).__name__}")
+    geom, flow = case.get("geometry"), case.get("flow")
+    if not isinstance(geom, dict):
+        raise CaseError("case.geometry must be an object")
+    if not isinstance(flow, dict):
+        raise CaseError("case.flow must be an object")
     rho_si, nu_si, _ = fluid_properties(case.get("fluid", {"kind": "air"}))
 
-    size_lu = float(geom["size_lu"])
-    u_lu = float(flow.get("u_lu", U_LU_DEFAULT_TUNNEL))
-    if not math.isfinite(size_lu) or size_lu <= 0:
+    if "size_lu" not in geom:
+        raise CaseError("geometry.size_lu is required")
+    size_lu = _num(geom["size_lu"], "geometry.size_lu")
+    u_lu = _num(flow.get("u_lu", U_LU_DEFAULT_TUNNEL), "flow.u_lu")
+    if size_lu <= 0:
         raise CaseError(f"geometry.size_lu must be a positive number, got {size_lu}")
-    if not math.isfinite(u_lu) or u_lu <= 0:
+    if u_lu <= 0:
         raise CaseError(f"flow.u_lu must be a positive number, got {u_lu}")
     mode = str(flow.get("mode", "tunnel"))
 
     if mode == "volume_force":
         # Pressure-driven channel (validation): nu from tau knob, no Re input.
-        tau = float(flow.get("tau", 1.0))
-        if not math.isfinite(tau) or not 0.501 < tau < 2.0:
+        tau = _num(flow.get("tau", 1.0), "flow.tau")
+        if not 0.501 < tau < 2.0:
             raise CaseError(f"tau={tau} outside (0.501, 2.0)")
         nu_lu = (tau - 0.5) / 3.0
         re_si = size_lu * u_lu / nu_si * 0.0  # meaningless here; keep 0
@@ -93,11 +120,13 @@ def derive(case: dict) -> Derived:
         unit_m = 1.0
         unit_s = 1.0
     else:
-        u_si = float(flow["u_si"])
-        length_si = float(flow["length_si"])  # physical reference length (model size)
-        if (not math.isfinite(u_si) or not math.isfinite(length_si)
-                or u_si <= 0 or length_si <= 0):
-            raise CaseError("u_si and length_si must be finite positive numbers")
+        for key in ("u_si", "length_si"):
+            if key not in flow:
+                raise CaseError(f"flow.{key} is required for tunnel mode")
+        u_si = _num(flow["u_si"], "flow.u_si")
+        length_si = _num(flow["length_si"], "flow.length_si")
+        if u_si <= 0 or length_si <= 0:
+            raise CaseError("u_si and length_si must be positive numbers")
         re_si = u_si * length_si / nu_si
         # exact Re similarity: nu_lu = u_lu * size_lu / Re
         nu_lu = u_lu * size_lu / re_si

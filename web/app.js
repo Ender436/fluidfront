@@ -76,7 +76,7 @@ function renderCases() {
       e.stopPropagation();
       if (!confirm(`Delete case "${c.name}"?`)) return;
       try {
-        await api(`/api/cases/${c.name}`, { method: "DELETE" });
+        await api(`/api/cases/${encodeURIComponent(c.name)}`, { method: "DELETE" });
         state.cases.delete(c.name);
         if (state.current === c.name) state.current = null;
         renderCases();
@@ -211,7 +211,7 @@ function runScreen() {
 async function pollRunFacts() {
   // pull once directly (progress events are throttled; this keeps UI fresh)
   try {
-    const detail = await api(`/api/cases/${state.current}`);
+    const detail = await api(`/api/cases/${encodeURIComponent(state.current)}`);
     if (detail.status) {
       state.cases.set(state.current, { ...state.cases.get(state.current),
         name: state.current, ...detail.status });
@@ -223,7 +223,7 @@ async function pollRunFacts() {
 async function doRun() {
   $("runerr").classList.add("hidden");
   try {
-    await api(`/api/cases/${state.current}/run`, { method: "POST" });
+    await api(`/api/cases/${encodeURIComponent(state.current)}/run`, { method: "POST" });
   } catch (e) {
     $("runerr").textContent = e.message;
     $("runerr").classList.remove("hidden");
@@ -245,7 +245,7 @@ async function resultsScreen() {
 
   // snapshots -> time selector (Q view rides the velocity snapshots)
   try {
-    state.snapSel[name] = await api(`/api/cases/${name}/snapshots`);
+    state.snapSel[name] = await api(`/api/cases/${encodeURIComponent(name)}/snapshots`);
     const snaps = state.snapSel[name][snapKey()] || [];
     const sel = $("f-time");
     sel.innerHTML = snaps.map(t => `<option value="${t}">${t}</option>`).reverse().join("");
@@ -272,7 +272,7 @@ async function loadForces() {
   const name = state.current;
   if (!name) return;
   try {
-    const f = await api(`/api/cases/${name}/forces`);
+    const f = await api(`/api/cases/${encodeURIComponent(name)}/forces`);
     const stats = plot($("chart"), f);
     // fewer than two force samples -> plot() returns null; don't try to call
     // .toFixed() on undefined while a run has just started
@@ -302,7 +302,7 @@ $("btn-new").onclick = () => show("new");
 $("btn-run").onclick = doRun;
 $("btn-stop").onclick = async () => {
   try {
-    await api(`/api/cases/${state.current}/stop`, { method: "POST" });
+    await api(`/api/cases/${encodeURIComponent(state.current)}/stop`, { method: "POST" });
   } catch (e) {
     const err = $("runerr");
     err.textContent = e.message;
@@ -416,20 +416,20 @@ $("f-export").onclick = async () => {
   st.textContent = "starting capture…";
   setBar(0);
   try {
-    await api(`/api/cases/${name}/export/begin`, { method: "POST" });
+    await api(`/api/cases/${encodeURIComponent(name)}/export/begin`, { method: "POST" });
     for (let i = 0; i < frames.length; i++) {
       st.textContent = `capturing frame ${i + 1}/${frames.length}…`;
       btn.textContent = `making… ${i + 1}/${frames.length}`;
       setBar(100 * (i + 1) / frames.length);
       await v.load(name, frames[i]);
       const bytes = jpegBytes(v.capture(1280, 720));
-      await api(`/api/cases/${name}/export/frame?i=${i}`,
+      await api(`/api/cases/${encodeURIComponent(name)}/export/frame?i=${i}`,
                 { method: "POST", headers: { "Content-Type": "image/jpeg" },
                   body: bytes });
     }
     st.textContent = "encoding… (a few seconds)";
     btn.textContent = "encoding…";
-    const res = await api(`/api/cases/${name}/export/finish`, {
+    const res = await api(`/api/cases/${encodeURIComponent(name)}/export/finish`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ fps, fmt }),
     });
@@ -459,7 +459,7 @@ $("f-summary").onclick = async () => {
   btn.disabled = true;
   try {
     const [detail, f] = await Promise.all([
-      api(`/api/cases/${name}`), api(`/api/cases/${name}/forces`)]);
+      api(`/api/cases/${encodeURIComponent(name)}`), api(`/api/cases/${encodeURIComponent(name)}/forces`)]);
     const stats = plot($("chart"), f); // same tail-mean math as the chart
     // the still reads much better with "hide fast flow" on (a dense cloud
     // otherwise hides the flow structure around the model), so the summary
